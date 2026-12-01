@@ -13,6 +13,7 @@
 #include "qemu/error-report.h"
 #include "qemu/base64.h"
 #include "qemu/mmap-alloc.h"
+#include "qemu/units.h"
 #include "qapi/error.h"
 #include "qapi/qapi-visit-sockets.h"
 #include "qom/object_interfaces.h"
@@ -336,6 +337,139 @@ static void tdx_init_fw_mem_region(void)
     }
 }
 
+/*
+ * Chunks are handed out to the prefault threads one at a time.  They are
+ * aligned so that two threads never work under the same S-EPT leaf page.
+ */
+#define TDX_PREFAULT_CHUNK_SIZE (64 * MiB)
+
+typedef struct TdxPrefaultJob {
+    GArray *chunks;     /* of struct kvm_pre_fault_memory */
+    int next_chunk;
+    bool failed;
+} TdxPrefaultJob;
+
+typedef struct TdxPrefaultThread {
+    QemuThread thread;
+    CPUState *cpu;
+    TdxPrefaultJob *job;
+    uint64_t done;
+    uint64_t skipped;
+} TdxPrefaultThread;
+
+static void *tdx_prefault_thread(void *opaque)
+{
+    TdxPrefaultThread *t = opaque;
+    TdxPrefaultJob *job = t->job;
+    uint64_t page_size = qemu_real_host_page_size();
+    int r;
+
+    while (!qatomic_read(&job->failed)) {
+        int idx = qatomic_fetch_inc(&job->next_chunk);
+        struct kvm_pre_fault_memory mem;
+
+        if (idx >= job->chunks->len) {
+            break;
+        }
+        mem = g_array_index(job->chunks, struct kvm_pre_fault_memory, idx);
+
+        while (mem.size) {
+            uint64_t left = mem.size;
+
+            r = kvm_vcpu_ioctl(t->cpu, KVM_PRE_FAULT_MEMORY, &mem);
+            t->done += left - mem.size;
+            if (!r || r == -EINTR || r == -EAGAIN) {
+                continue;
+            }
+            if (r != -ENOENT && r != -EFAULT) {
+                warn_report("TDX: prefault of GPA 0x%" PRIx64 " failed: %s",
+                            (uint64_t)mem.gpa, strerror(-r));
+                qatomic_set(&job->failed, true);
+                return NULL;
+            }
+            /* Not backed by private memory (e.g. legacy VGA hole), skip it */
+            mem.gpa += page_size;
+            mem.size -= MIN(page_size, mem.size);
+            t->skipped += page_size;
+        }
+    }
+
+    return NULL;
+}
+
+/*
+ * Map all not-yet-accepted RAM into the S-EPT (TDH.MEM.PAGE.AUG) up front,
+ * so that the guest's TDG.MEM.PAGE.ACCEPT doesn't take an EPT violation exit
+ * for every page.  This is best effort: anything that can't be mapped here
+ * is faulted in on demand as usual.
+ *
+ * KVM_PRE_FAULT_MEMORY is a vCPU ioctl, so use one thread per vCPU.
+ */
+static void tdx_prefault_ram(void)
+{
+    int64_t start = g_get_monotonic_time();
+    uint64_t done = 0, skipped = 0;
+    TdxPrefaultJob job = {};
+    TdxPrefaultThread *threads;
+    int i, nr_threads = 0;
+    CPUState *cpu;
+
+    if (!kvm_pre_fault_memory_supported) {
+        warn_report("TDX: KVM_PRE_FAULT_MEMORY is not supported, "
+                    "ignoring prefault-memory=on");
+        return;
+    }
+
+    job.chunks = g_array_new(false, false, sizeof(struct kvm_pre_fault_memory));
+    for (i = 0; i < tdx_guest->nr_ram_entries; i++) {
+        TdxRamEntry *e = &tdx_guest->ram_entries[i];
+        uint64_t gpa = e->address, end = e->address + e->length;
+
+        if (e->type != TDX_RAM_UNACCEPTED) {
+            continue;
+        }
+
+        while (gpa < end) {
+            uint64_t next = MIN(end, QEMU_ALIGN_DOWN(gpa, TDX_PREFAULT_CHUNK_SIZE) +
+                                     TDX_PREFAULT_CHUNK_SIZE);
+            struct kvm_pre_fault_memory mem = {
+                .gpa = gpa,
+                .size = next - gpa,
+            };
+
+            g_array_append_val(job.chunks, mem);
+            gpa = next;
+        }
+    }
+
+    CPU_FOREACH(cpu) {
+        nr_threads++;
+    }
+    threads = g_new0(TdxPrefaultThread, nr_threads);
+
+    i = 0;
+    CPU_FOREACH(cpu) {
+        threads[i].cpu = cpu;
+        threads[i].job = &job;
+        qemu_thread_create(&threads[i].thread, "tdx-prefault",
+                           tdx_prefault_thread, &threads[i],
+                           QEMU_THREAD_JOINABLE);
+        i++;
+    }
+
+    for (i = 0; i < nr_threads; i++) {
+        qemu_thread_join(&threads[i].thread);
+        done += threads[i].done;
+        skipped += threads[i].skipped;
+    }
+
+    g_free(threads);
+    g_array_free(job.chunks, true);
+
+    trace_tdx_prefault_ram(done, skipped, nr_threads,
+                           (g_get_monotonic_time() - start) / 1000);
+}
+
 static void tdx_finalize_vm(Notifier *notifier, void *unused)
 {
     TdxFirmware *tdvf = &tdx_guest->tdvf;
@@ -388,6 +522,9 @@ static void tdx_finalize_vm(Notifier *notifier, void *unused)
     ram_block_discard_range(ram_block, 0, ram_block->max_length);
 
     tdx_vm_ioctl(KVM_TDX_FINALIZE_VM, 0, NULL, &error_fatal);
+    if (tdx_guest->prefault_memory) {
+        tdx_prefault_ram();
+    }
     CONFIDENTIAL_GUEST_SUPPORT(tdx_guest)->ready = true;
 }
 
@@ -1463,6 +1600,16 @@ static void tdx_guest_set_sept_ve_disable(Object *obj, bool value, Error **errp)
     }
 }
 
+static bool tdx_guest_get_prefault_memory(Object *obj, Error **errp)
+{
+    return TDX_GUEST(obj)->prefault_memory;
+}
+
+static void tdx_guest_set_prefault_memory(Object *obj, bool value, Error **errp)
+{
+    TDX_GUEST(obj)->prefault_memory = value;
+}
+
 static char *tdx_guest_get_mrconfigid(Object *obj, Error **errp)
 {
     TdxGuest *tdx = TDX_GUEST(obj);
@@ -1563,6 +1710,9 @@ static void tdx_guest_init(Object *obj)
     object_property_add_bool(obj, "sept-ve-disable",
                              tdx_guest_get_sept_ve_disable,
                              tdx_guest_set_sept_ve_disable);
+    object_property_add_bool(obj, "prefault-memory",
+                             tdx_guest_get_prefault_memory,
+                             tdx_guest_set_prefault_memory);
     object_property_add_str(obj, "mrconfigid",
                             tdx_guest_get_mrconfigid,
                             tdx_guest_set_mrconfigid);

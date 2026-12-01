@@ -57,6 +57,7 @@ typedef struct TdxGuest {
     char *mrconfigid;       /* base64 encoded sha384 digest */
     char *mrowner;          /* base64 encoded sha384 digest */
     char *mrownerconfig;    /* base64 encoded sha384 digest */
+    bool prefault_memory;
 
     MemoryRegion *tdvf_mr;
     TdxFirmware tdvf;

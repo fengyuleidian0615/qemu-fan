@@ -1126,6 +1126,11 @@
 #     of PENDING pages.  Some guest OS (e.g., Linux TD guest) may
 #     require this to be set, otherwise they refuse to boot.
 #
+# @prefault-memory: map all guest RAM with KVM_PRE_FAULT_MEMORY
+#     before the guest starts, so that the guest accepting memory
+#     doesn't exit to the host for every page.  This allocates all
+#     guest memory up front.  (default: false) (since 11.1)
+#
 # @mrconfigid: ID for non-owner-defined configuration of the guest TD,
 #     e.g., run-time or OS configuration (base64 encoded SHA384
 #     digest).  Defaults to all zeros.
@@ -1152,6 +1157,7 @@
 { 'struct': 'TdxGuestProperties',
   'data': { '*attributes': 'uint64',
             '*sept-ve-disable': 'bool',
+            '*prefault-memory': 'bool',
             '*mrconfigid': 'str',
             '*mrowner': 'str',
             '*mrownerconfig': 'str',
